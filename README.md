@@ -1,23 +1,61 @@
 # Temperature alerts — step-by-step guide
 
-```
-YOUR PC                         GOOGLE CLOUD
-simulate.py ──publish──▶ Pub/Sub topic "temperatures"
-                              │ push (HTTP POST)
-                              ▼
-                     Cloud Run "temp-service"
-                       ├─ every reading     → Firestore  temperatures/{eventId}
-                       └─ temp > threshold  → Firestore  alerts/{eventId}  (only once)
-                              │
-                              ▼ real time
-                     Cloud Run "temp-dashboard" (web page)  →  https://temp-dashboard-xxxx.run.app
+## Architecture
+
+![Architecture: simulate.py → Pub/Sub → temp-service → Firestore → temp-dashboard → Browser](images/architecture.png)
+
+1. **simulate.py** (your PC) publishes one message per sensor reading to the Pub/Sub topic `temperatures`.
+2. **Pub/Sub** pushes each message (HTTP POST) to the Cloud Run service **temp-service**.
+3. **temp-service** saves every reading in Firestore `temperatures/{eventId}` and, if the
+   temperature is above 30 °C, creates `alerts/{eventId}` (only once per event).
+4. **temp-dashboard** (Cloud Run) reads Firestore and serves the web page + API `/api/data`.
+5. The **browser** refreshes every second and only downloads the new readings.
+
+## Message format
+
+Each message sent by `simulate.py` to Pub/Sub contains one reading as JSON:
+
+```json
+{
+  "eventId": "sensor-2-80f4c932734e",
+  "sensorId": "sensor-2",
+  "temperature": 22.8,
+  "unit": "C",
+  "timestamp": "2026-12-12T07:31:49.136+00:00"
+}
 ```
 
-**Why republishing the same event gives only one alert:** the alert's document ID
-is the event's `eventId`. The service uses Firestore `create()`, which refuses to
-create a document that already exists. A second copy of the same event is ignored.
+| Field | Meaning |
+|---|---|
+| `eventId` | Unique ID of the reading (sensor name + random hex). Used as the Firestore document ID, which guarantees **one alert per event** |
+| `sensorId` | Which sensor sent the reading (`sensor-1`, `sensor-2`, …) |
+
+The sensor name is also attached as a Pub/Sub attribute (`sensorId`). Pub/Sub gives each
+message its own message ID  different even when the same event is republished  so the
+service relies on `eventId`, not on the message ID.
 
 ---
+
+## Screenshots
+
+### Simulator running on the PC
+
+Each line is one message published to Pub/Sub (`event=` is the eventId, `msg=` is the Pub/Sub message ID).
+
+![simulate.py output](images/simulation.png)
+
+### ThermoAlert web dashboard
+
+Live sensor cards, temperature chart with sensor checkboxes and time window, and searchable alerts and readings tables.
+
+![ThermoAlert dashboard](images/dashboard.png)
+
+### Cloud Run services
+
+The two deployed services: `temp-service` (alert logic) and `temp-dashboard` (web page + API).
+
+![gcloud run services list](images/cloud-run-services.png)
+
 
 ## Where each file goes
 
@@ -179,6 +217,8 @@ python simulate.py --project REAL_ID --sensors 5 --interval 1   # more sensors, 
 python simulate.py --project REAL_ID --spike-chance 0.3         # more alerts
 python simulate.py --project REAL_ID --count 10                 # stop after 10 rounds
 ```
+
+---
 
 ---
 
