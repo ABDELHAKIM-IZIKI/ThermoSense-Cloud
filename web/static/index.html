@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Temperature monitor</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --card: #ffffff; --text: #1d2430; --muted: #6b7280;
+      --border: #e3e6eb; --ok: #0f9d58; --alert: #d93025; --alert-bg: #fdecea;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #14171c; --card: #1d2128; --text: #e8eaed; --muted: #9aa0a6;
+              --border: #2c313a; --alert-bg: #3a1e1c; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+           background: var(--bg); color: var(--text); }
+    header { display: flex; align-items: center; justify-content: space-between;
+             padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
+    h1 { font-size: 20px; margin: 0; font-weight: 600; }
+    h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+    .status { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+    .dot.live { background: var(--ok); }
+    main { max-width: 1200px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .sensors { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+    .sensor { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .sensor.hot { border-color: var(--alert); background: var(--alert-bg); }
+    .sensor .name { font-size: 13px; color: var(--muted); }
+    .sensor .temp { font-size: 30px; font-weight: 600; margin: 4px 0; }
+    .sensor.hot .temp { color: var(--alert); }
+    .sensor .time { font-size: 12px; color: var(--muted); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+    .chart-wrap { position: relative; height: 320px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    td.hot { color: var(--alert); font-weight: 600; }
+    .scroll { max-height: 340px; overflow-y: auto; }
+    .empty { color: var(--muted); font-size: 13px; }
+    .badge { display: inline-block; background: var(--alert); color: #fff; border-radius: 999px;
+             padding: 1px 8px; font-size: 12px; margin-left: 6px; }
+    .new { animation: flash 1.5s ease-out; }
+    @keyframes flash { from { background: var(--alert-bg); } to { background: transparent; } }
+    .error { color: var(--alert); font-size: 13px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Temperature monitor</h1>
+    <div class="status"><span id="project"></span><span id="dot" class="dot"></span><span id="status">Connecting…</span></div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Sensors (latest reading) · threshold <span id="threshold"></span> °C</h2>
+      <div id="sensors" class="sensors"><p class="empty">Waiting for data…</p></div>
+    </section>
+
+    <section class="card">
+      <h2>Temperature over time</h2>
+      <div class="chart-wrap"><canvas id="chart"></canvas></div>
+    </section>
+
+    <div class="grid2">
+      <section class="card">
+        <h2>Alerts <span id="alertCount" class="badge">0</span></h2>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Sensor</th><th>Temp</th><th>Event ID</th></tr></thead>
+            <tbody id="alerts"></tbody>
+          </table>
+          <p id="alertsEmpty" class="empty">No alerts yet.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Latest readings</h2>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Time</th><th>Sensor</th><th>Temp</th></tr></thead>
+            <tbody id="readings"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+    <p id="error" class="error"></p>
+  </main>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+  <script>
+    const REFRESH_MS = 2000;   // how often the page asks the server for new data
+
+    const $ = (id) => document.getElementById(id);
+    const fmtTime = (iso) => iso ? new Date(iso).toLocaleTimeString() : "…";
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const palette = ["#1a73e8", "#e37400", "#0f9d58", "#9334e6", "#d01884", "#12b5cb", "#5f6368"];
+    let THRESHOLD = 30;
+    const seenAlerts = new Set();
+    let firstLoad = true;
+
+    function setLive(ok, text) {
+      $("dot").classList.toggle("live", ok);
+      $("status").textContent = text;
+    }
+
+    // ─── Chart ───────────────────────────────────────────────────────────────
+    const chart = new Chart($("chart"), {
+      type: "line",
+      data: { datasets: [] },
+      options: {
+        animation: false,
+        maintainAspectRatio: false,
+        parsing: false,
+        interaction: { mode: "nearest", intersect: false },
+        scales: {
+          x: { type: "linear", ticks: { callback: (v) => new Date(v).toLocaleTimeString(), maxTicksLimit: 8 } },
+          y: { title: { display: true, text: "°C" } },
+        },
+        plugins: {
+          tooltip: { callbacks: { title: (items) => new Date(items[0].parsed.x).toLocaleTimeString() } },
+        },
+      },
+    });
+
+    function updateChart(readings) {
+      const bySensor = new Map();
+      for (const r of readings) {
+        if (!r.timestamp) continue;
+        if (!bySensor.has(r.sensorId)) bySensor.set(r.sensorId, []);
+        bySensor.get(r.sensorId).push({ x: Date.parse(r.timestamp), y: r.temperature });
+      }
+      const ids = [...bySensor.keys()].sort();
+      const datasets = ids.map((id, i) => ({
+        label: id,
+        data: bySensor.get(id).sort((a, b) => a.x - b.x),
+        borderColor: palette[i % palette.length],
+        backgroundColor: palette[i % palette.length],
+        borderWidth: 2, pointRadius: 2, tension: 0.25,
+      }));
+      const xs = datasets.flatMap((d) => d.data.map((p) => p.x));
+      if (xs.length) {
+        datasets.push({
+          label: `Threshold (${THRESHOLD} °C)`,
+          data: [{ x: Math.min(...xs), y: THRESHOLD }, { x: Math.max(...xs), y: THRESHOLD }],
+          borderColor: "#d93025", borderDash: [6, 4], borderWidth: 1.5, pointRadius: 0,
+        });
+      }
+      chart.data.datasets = datasets;
+      chart.update();
+    }
+
+    // ─── Sensor cards + readings table ───────────────────────────────────────
+    function updateSensors(readings) {
+      const latest = new Map();               // readings are newest first
+      for (const r of readings) if (!latest.has(r.sensorId)) latest.set(r.sensorId, r);
+      const ids = [...latest.keys()].sort();
+      $("sensors").innerHTML = ids.length ? ids.map((id) => {
+        const r = latest.get(id);
+        const hot = r.temperature > THRESHOLD;
+        return `<div class="sensor ${hot ? "hot" : ""}">
+          <div class="name">${esc(id)}</div>
+          <div class="temp">${r.temperature.toFixed(1)} °C</div>
+          <div class="time">${fmtTime(r.timestamp)}${hot ? " · above threshold" : ""}</div>
+        </div>`;
+      }).join("") : '<p class="empty">Waiting for data… start simulate.py</p>';
+
+      $("readings").innerHTML = readings.slice(0, 40).map((r) => `
+        <tr><td>${fmtTime(r.timestamp)}</td><td>${esc(r.sensorId)}</td>
+        <td class="${r.temperature > THRESHOLD ? "hot" : ""}">${r.temperature.toFixed(1)} °C</td></tr>`).join("");
+    }
+
+    // ─── Alerts table ────────────────────────────────────────────────────────
+    function updateAlerts(alerts, total) {
+      $("alertCount").textContent = total;
+      $("alertsEmpty").style.display = alerts.length ? "none" : "block";
+      $("alerts").innerHTML = alerts.map((a) => {
+        const isNew = !firstLoad && !seenAlerts.has(a.eventId);
+        seenAlerts.add(a.eventId);
+        return `<tr class="${isNew ? "new" : ""}">
+          <td>${fmtTime(a.timestamp)}</td><td>${esc(a.sensorId)}</td>
+          <td class="hot">${a.temperature.toFixed(1)} °C</td>
+          <td style="font-family:monospace;font-size:12px">${esc(a.eventId)}</td></tr>`;
+      }).join("");
+    }
+
+    // ─── Poll the server ─────────────────────────────────────────────────────
+    async function refresh() {
+      try {
+        const res = await fetch("/api/data", { cache: "no-store" });
+        if (!res.ok) throw new Error(`server answered ${res.status}`);
+        const data = await res.json();
+        THRESHOLD = data.threshold;
+        $("threshold").textContent = THRESHOLD;
+        $("project").textContent = `Project: ${data.projectId} ·`;
+        updateSensors(data.readings);
+        updateChart(data.readings);
+        updateAlerts(data.alerts, data.totalAlerts);
+        firstLoad = false;
+        $("error").textContent = "";
+        setLive(true, `Live · ${data.readings.length} readings · ${new Date().toLocaleTimeString()}`);
+      } catch (err) {
+        console.error(err);
+        setLive(false, "Error");
+        $("error").textContent =
+          `Could not load data: ${err.message}\n` +
+          "Check the dashboard logs: gcloud run services logs read temp-dashboard --region europe-west1 --limit 20";
+      } finally {
+        setTimeout(refresh, REFRESH_MS);
+      }
+    }
+    refresh();
+  </script>
+</body>
+</html>
